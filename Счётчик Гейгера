@@ -1,0 +1,229 @@
+library IEEE;
+use IEEE.STD_LOGIC_1164.ALL;
+use IEEE.NUMERIC_STD.ALL;
+
+entity geiger_counter is
+    Port (
+        clk        : in  STD_LOGIC;
+        btn_geiger : in  STD_LOGIC;
+        btn_reset  : in  STD_LOGIC;
+        seg        : out STD_LOGIC_VECTOR(7 downto 0);
+        dig        : out STD_LOGIC_VECTOR(7 downto 0);
+        beeper     : out STD_LOGIC
+    );
+end geiger_counter;
+
+architecture Behavioral of geiger_counter is
+
+    constant CLK_FREQ   : integer := 50_000_000;
+    constant T_10S      : integer := 500_000_000;
+    constant T_2S       : integer := 100_000_000;
+    constant DEBOUNCE   : integer := 500_000;
+    constant MUX_PERIOD : integer := 50_000;
+
+    signal cnt_10s   : integer range 0 to T_10S      := 0;
+    signal cnt_buzz  : integer range 0 to T_2S       := 0;
+    signal cnt_mux   : integer range 0 to MUX_PERIOD := 0;
+    signal cnt_dg    : integer range 0 to DEBOUNCE   := 0;
+    signal cnt_dr    : integer range 0 to DEBOUNCE   := 0;
+
+    signal sync_g    : std_logic_vector(1 downto 0) := "11";
+    signal sync_r    : std_logic_vector(1 downto 0) := "11";
+    signal stbl_g    : std_logic := '1';
+    signal stbl_r    : std_logic := '1';
+    signal fall_g    : std_logic := '0';
+    signal fall_r    : std_logic := '0';
+
+    -- BCD Счетчики для разрядов (избавляемся от тяжелого деления)
+    signal dig_units : integer range 0 to 9 := 0;
+    signal dig_tens  : integer range 0 to 9 := 0;
+    signal dig_huns  : integer range 0 to 9 := 0;
+    signal pulses    : integer range 0 to 1023 := 0;
+
+    signal alert     : std_logic := '0';
+    signal buzz_on   : std_logic := '0';
+    signal mux_tick  : std_logic := '0';
+    signal dig_idx   : integer range 0 to 7 := 0;
+
+    type seg_lut_t is array(0 to 9) of std_logic_vector(7 downto 0);
+    constant DIGIT_LUT : seg_lut_t := (
+        0 => "11000000", 1 => "11111001", 2 => "10100100", 3 => "10110000",
+        4 => "10011001", 5 => "10010010", 6 => "10000010", 7 => "11111000",
+        8 => "10000000", 9 => "10010000"
+    );
+
+    type alert_lut_t is array(0 to 7) of std_logic_vector(7 downto 0);
+    constant ALERT_LUT : alert_lut_t := (
+        0 => "11111111", 1 => "11111111", 2 => "10000111", 3 => "10101111",
+        4 => "10000110", 5 => "11000111", 6 => "11000111", 7 => "10001000"
+    );
+
+begin
+
+    beeper <= buzz_on;
+
+    -- =========================================================
+    -- P1: Моментальный антидребезг Geiger (K2)
+    -- =========================================================
+    p_deb_geiger : process(clk)
+    begin
+        if rising_edge(clk) then
+            sync_g <= sync_g(0) & btn_geiger;
+            fall_g <= '0';
+
+            if cnt_dg > 0 then
+                cnt_dg <= cnt_dg - 1; -- Игнорируем кнопку, пока таймер не истечет
+            else
+                if stbl_g = '1' and sync_g(1) = '0' then
+                    fall_g <= '1';        -- Моментальный триггер!
+                    cnt_dg <= DEBOUNCE;   -- Засыпаем на 10 мс
+                end if;
+                stbl_g <= sync_g(1);
+            end if;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- P2: Моментальный антидребезг Reset (K3)
+    -- =========================================================
+    p_deb_reset : process(clk)
+    begin
+        if rising_edge(clk) then
+            sync_r <= sync_r(0) & btn_reset;
+            fall_r <= '0';
+
+            if cnt_dr > 0 then
+                cnt_dr <= cnt_dr - 1;
+            else
+                if stbl_r = '1' and sync_r(1) = '0' then
+                    fall_r <= '1';
+                    cnt_dr <= DEBOUNCE;
+                end if;
+                stbl_r <= sync_r(1);
+            end if;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- P3: Основной конечный автомат + BCD счетчик
+    -- =========================================================
+    p_main : process(clk)
+    begin
+        if rising_edge(clk) then
+            -- Считаем нажатия (BCD формат)
+            if fall_g = '1' and alert = '0' then
+                if pulses < 999 then
+                    pulses <= pulses + 1;
+                    
+                    if dig_units = 9 then
+                        dig_units <= 0;
+                        if dig_tens = 9 then
+                            dig_tens <= 0;
+                            if dig_huns < 9 then
+                                dig_huns <= dig_huns + 1;
+                            end if;
+                        else
+                            dig_tens <= dig_tens + 1;
+                        end if;
+                    else
+                        dig_units <= dig_units + 1;
+                    end if;
+                end if;
+            end if;
+
+            -- 10-секундный интервал
+            if cnt_10s < T_10S - 1 then
+                cnt_10s <= cnt_10s + 1;
+            else
+                cnt_10s <= 0;
+                if pulses > 5 then
+                    alert    <= '1';
+                    buzz_on  <= '1';
+                    cnt_buzz <= 0;
+                end if;
+                
+                -- Сброс счетчиков
+                pulses    <= 0;
+                dig_units <= 0;
+                dig_tens  <= 0;
+                dig_huns  <= 0;
+            end if;
+
+            -- Таймер биппера
+            if buzz_on = '1' then
+                if cnt_buzz < T_2S - 1 then
+                    cnt_buzz <= cnt_buzz + 1;
+                else
+                    buzz_on <= '0';
+                end if;
+            end if;
+
+            -- Ручной сброс по K3
+            if fall_r = '1' then
+                alert     <= '0';
+                buzz_on   <= '0';
+                pulses    <= 0;
+                dig_units <= 0;
+                dig_tens  <= 0;
+                dig_huns  <= 0;
+                cnt_10s   <= 0;
+            end if;
+        end if;
+    end process;
+
+    -- =========================================================
+    -- P4 & P5: Мультиплексор и Индикация
+    -- =========================================================
+    p_mux_timer : process(clk)
+    begin
+        if rising_edge(clk) then
+            mux_tick <= '0';
+            if cnt_mux < MUX_PERIOD - 1 then
+                cnt_mux <= cnt_mux + 1;
+            else
+                cnt_mux  <= 0;
+                mux_tick <= '1';
+            end if;
+        end if;
+    end process;
+
+    p_display : process(clk)
+    begin
+        if rising_edge(clk) then
+            if mux_tick = '1' then
+                if dig_idx = 7 then
+                    dig_idx <= 0;
+                else
+                    dig_idx <= dig_idx + 1;
+                end if;
+            end if;
+
+            dig <= (others => '1');
+            dig(dig_idx) <= '0';
+
+            if alert = '1' then
+                seg <= ALERT_LUT(dig_idx);
+            else
+                case dig_idx is
+                    when 0 => 
+                        seg <= DIGIT_LUT(dig_units);
+                    when 1 => 
+                        if dig_tens > 0 or dig_huns > 0 then
+                            seg <= DIGIT_LUT(dig_tens);
+                        else
+                            seg <= "11111111";
+                        end if;
+                    when 2 => 
+                        if dig_huns > 0 then
+                            seg <= DIGIT_LUT(dig_huns);
+                        else
+                            seg <= "11111111";
+                        end if;
+                    when others =>
+                        seg <= "11111111";
+                end case;
+            end if;
+        end if;
+    end process;
+
+end Behavioral;
